@@ -29,10 +29,10 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 mod appimage;
 
-const LATEST: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases/latest";
-const ALL_RELEASES: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases";
-const BY_TAG: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/LoserDenji/Bitchord-Desktop-Revived/releases";
+const LATEST: &str = "https://api.github.com/repos/helox07/Bitchord-Desktop-Revived/releases/latest";
+const ALL_RELEASES: &str = "https://api.github.com/repos/helox07/Bitchord-Desktop-Revived/releases";
+const BY_TAG: &str = "https://api.github.com/repos/helox07/Bitchord-Desktop-Revived/releases/tags/v";
+pub const RELEASES: &str = "https://github.com/helox07/Bitchord-Desktop-Revived/releases";
 
 /// Release notes by version: `None` while fetching or when there are none.
 type Notes = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;

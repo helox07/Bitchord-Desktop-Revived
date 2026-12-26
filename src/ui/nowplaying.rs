@@ -106,7 +106,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     // The sheet grows out of the player bar's pill and collapses back into it, its
     // rect interpolated between the two — and the pill's art stands down for the
     // flight, so only the flying sleeve is seen between the two places.
-    let pill = super::shell::pill_rect(ctx, full);
+    let pill = full.translate(vec2(0.0, full.height()));
     let pill_art = super::shell::pill_art_rect(ctx, pill);
     let flying = t < 0.999;
     super::shell::set_flight(ctx, flying);
@@ -380,7 +380,8 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     // when the cover column is hidden (a narrow window showing lyrics) does it stay up
     // here. One clone a frame, shared with the cover column rather than taken again
     // inside it.
-    let cover_hidden = (narrow || cs.layout == Layout::LyricsOnly) && app.np_tab != NpTab::Art && !no_lyrics;
+        let queue_split = app.np_tab == NpTab::UpNext && area.width() >= 640.0;
+        let cover_hidden = !queue_split && (narrow || cs.layout == Layout::LyricsOnly) && app.np_tab != NpTab::Art && !no_lyrics;
     let heard = heard_track(app, &track, hold.is_some());
     let lyrics_menu = app.np_tab == NpTab::Lyrics && !no_lyrics;
     // With the app's own title bar these go in the notches: the close arrow in its own
@@ -446,7 +447,8 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     let (panel_vis, art_vis) = (motion.panel_vis, motion.art_vis);
     // The cover gliding between its two places (wide layouts): a gentle S-curve.
     let glide = p * p * (3.0 - 2.0 * p);
-    let lyrics_only = narrow || cs.layout == Layout::LyricsOnly;
+    let queue_split = panel_tab == NpTab::UpNext && content.width() >= 640.0;
+    let lyrics_only = !queue_split && (narrow || cs.layout == Layout::LyricsOnly);
     // reCover: the backdrop cover sits on the left, so the lyrics take the right side.
     // The backdrop override counts: the layout follows the mode actually showing.
     let beside_cover = !narrow && cs.layout == Layout::LyricsOnly
@@ -461,7 +463,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         if art_vis > 0.001 {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
             cui.multiply_opacity(art_vis);
-            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, flight);
+            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, 0.42, flight);
         } else {
             // Hidden behind the lyrics: have it loaded for when they're turned off.
             widgets::preload_cover(ui.ctx(), &track.thumbs, px);
@@ -471,7 +473,10 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         // Cover column, on the preset's side; it glides to the center as the panel leaves.
         let frac = if cs.layout == Layout::CoverHero { 0.5 } else { 0.42 };
         let col_w = content.width() * frac;
-        let col_panel = if cs.side == Side::Right {
+        let queue_left = full.right() - full.width() * 0.35;
+        let col_panel = if queue_split {
+            Rect::from_min_max(pos2(full.left(), content.top()), pos2(queue_left, content.bottom()))
+        } else if cs.side == Side::Right {
             Rect::from_min_size(pos2(content.right() - col_w, content.top()), vec2(col_w, content.height()))
         } else {
             Rect::from_min_size(content.min, vec2(col_w, content.height()))
@@ -479,8 +484,11 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         let col = Rect::from_min_max(col_art.min.lerp(col_panel.min, glide), col_art.max.lerp(col_panel.max, glide));
         // One image size for the whole glide, the bigger of its two ends.
         let px = (art_side(cs, col_art).max(art_side(cs, col_panel)) * ppp) as u32;
-        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight);
-        if cs.side == Side::Right {
+        let vertical_balance = if queue_split { egui::lerp(0.42..=0.5, glide) } else { 0.42 };
+        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, vertical_balance, flight);
+        if queue_split {
+            Rect::from_min_max(pos2(queue_left, content.top()), content.max)
+        } else if cs.side == Side::Right {
             Rect::from_min_max(content.min, pos2(col_panel.left() - 28.0, content.bottom()))
         } else {
             Rect::from_min_max(pos2(col_panel.right() + 28.0, content.top()), content.max)
@@ -550,7 +558,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         app.np_tab = if on { NpTab::Art } else { NpTab::UpNext };
     }
 
-    edge_volume(app, ui, full, content);
+    if art_vis < 0.01 { edge_volume(app, ui, full, content); }
 }
 
 /// The volume at Now playing's left edge, in whichever shape Settings › Appearance
@@ -1224,14 +1232,14 @@ fn art_side(cs: &crate::preset::CoverStyle, col: Rect) -> f32 {
 /// transport — the order the reference keeps them in. `heard`: what's heard (the song
 /// version of the video on show, the outgoing song of a handoff), for its star and
 /// menus. `px`: the size to fetch the image at (fixed while the column glides).
-fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, flight: Option<Flight>) {
+fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, vertical_balance: f32, flight: Option<Flight>) {
     use crate::preset::Shape;
     // A handoff's outgoing song is still what's heard: its seek is its own.
     let hold = app.mix_hold().map(|h| (h.total, h.mix, app.mix_hold_pos(h)));
     let look = app.look();
     let cs = &look.cover;
     let side = art_side(cs, col);
-    let art = Rect::from_center_size(pos2(col.center().x, col.top() + side / 2.0 + (col.height() - side - 190.0).max(0.0) * 0.42), Vec2::splat(side));
+    let art = Rect::from_center_size(pos2(col.center().x, col.top() + side / 2.0 + (col.height() - side - 190.0).max(0.0) * vertical_balance), Vec2::splat(side));
     let round = cs.shape != Shape::Rounded;
     let radius = if round { side / 2.0 } else { cs.radius.clamp(0.0, side / 2.0) };
     let cr = egui::CornerRadius::same(radius.min(255.0) as u8);
@@ -1276,6 +1284,9 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         }
     } else {
         widgets::paint_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, &track.thumbs, drawn_radius, 1.0, px);
+    if let Some(next) = app.queue.upcoming() {
+        widgets::preload_cover(ui.ctx(), &next.thumbs, px);
+    }
         // The song's animated cover over the still until its first frame arrives:
         // Apple's clip for its release, or Spotify's canvas where Apple has none.
         if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
@@ -1344,19 +1355,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let sr = named(sr, if liked { "Remove from favourites" } else { "Add to favourites" }).on_hover_cursor(egui::CursorIcon::PointingHand);
     // Held, the star drains and the like goes only once the hold is done (see `ratings`).
     let gesture = super::ratings::like_gesture(ui, &sr, (&heard.id, app.generation), liked, None);
-    let sh = theme::anim_bool(ui.ctx(), sr.id.with("h"), sr.hovered(), 0.1);
-    let pop = theme::anim_bool(ui.ctx(), ("liked", &heard.id), liked, 0.3);
-    // The same translucent disc as the ⋯ beside it, a little brighter once liked.
-    let disc = (0.09 + 0.07 * sh + 0.05 * pop).min(0.30);
-    if disc > 0.0 {
-        ui.painter().circle_filled(star.center(), 15.0, theme::glass(disc));
-    }
-    let dim = 0.85 + 0.15 * sh;
-    let tint = theme::lerp_color(theme::with_alpha(Color32::WHITE, dim), app.accent_color(), pop);
-    super::glyphs::draw(ui, star.center(), 19.0, super::glyphs::STAR, tint);
-    if pop > 0.0 {
-        super::glyphs::draw(ui, star.center(), 19.0, super::glyphs::STAR_FILLED, theme::with_alpha(app.accent_color(), pop * (1.0 - gesture.progress)));
-    }
+    super::glyphs::heart(ui, star.center(), 19.0, liked, Color32::WHITE);
     if gesture.hint {
         super::ratings::unlike_hint(ui, &sr);
     }
@@ -1456,9 +1455,9 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // Transport: the reference's row — shuffle, previous, play, next, repeat — 52 tall,
     // no wider than 315, its buttons 36/48/56/48/36 with icons of 30/40/48/40/30.
     let ty = info_y + 99.0 + 26.0;
-    let row_w = w.min(315.0);
-    let sizes = [36.0f32, 48.0, 56.0, 48.0, 36.0];
-    let icons = [30.0f32, 40.0, 48.0, 40.0, 30.0];
+    let row_w = (art.width() - 224.0).clamp(186.0, 250.0);
+    let sizes = [28.0f32, 36.0, 42.0, 36.0, 28.0];
+    let icons = [24.0f32, 30.0, 36.0, 30.0, 24.0];
     let gap = ((row_w - sizes.iter().sum::<f32>()) / 4.0).max(4.0);
     let mut xs = [0.0f32; 5];
     let mut cx = art.center().x - row_w / 2.0;
@@ -1537,6 +1536,24 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if r.clicked() {
         app.repeat_toggle();
     }
+
+    let mini_center = pos2(art.right() - 24.0, ty);
+    let mini = Rect::from_center_size(mini_center, Vec2::splat(48.0));
+    let mr = named(ui.interact(mini, ui.scope_id().with("np-mini"), Sense::click()), "Mini player (Ctrl+M)")
+        .on_hover_text("Mini player (Ctrl+M)")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let scale = if mr.is_pointer_button_down_on() { 0.9 } else { 1.0 };
+    widgets::icon_at(ui, mini_center, icon::PICTURE_IN_PICTURE, icons[3] * 0.8 * scale, Color32::WHITE);
+    if mr.has_focus() {
+        ui.painter().rect_stroke(mini.shrink(3.0), 6.0, egui::Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
+    }
+    if mr.clicked() {
+        app.actions.push(Action::Mini(true));
+    }
+    let center = pos2(art.left() + 24.0, ty);
+    let slider_width = (art.width() / 2.0 - row_w / 2.0 - 58.0).clamp(8.0, 62.0);
+    let slider = Rect::from_center_size(center + vec2(26.0 + slider_width / 2.0, 0.0), vec2(slider_width, 22.0));
+    super::shell::hover_volume(app, ui, center, slider, "now-playing-volume", 28.0, Color32::WHITE);
 
     if no_lyrics && app.np_tab == NpTab::Lyrics {
         // A brief note, faded out after a few seconds.
@@ -1871,8 +1888,6 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         if resp.has_focus() {
             ui.painter().rect_stroke(rect, super::titlebar::button_radius(), egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
         }
-    } else {
-        ui.painter().circle_filled(rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
     }
     let (gap, dot) = if compact { (5.0, 1.5) } else { (6.0, 1.9) };
     for dx in [-gap, 0.0, gap] {

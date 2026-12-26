@@ -173,9 +173,29 @@ fn main() -> eframe::Result {
             handed = deeplink::forward_show();
         }
         show_requested = !handed && std::env::args_os().skip(1).any(|a| a == deeplink::SHOW_FLAG);
-        if !handed {
-            // Nobody answered: the holder died mid-startup. Keep its channel for us.
-            deeplink::take_over();
+        if !handed && !deeplink::take_over() && cfg!(windows) {
+            // A temporarily busy or exiting copy still owns the pipe. Only start
+            // another window after taking ownership, even during an update.
+            let update = std::env::args_os().any(|arg| arg == deeplink::RELAUNCH_FLAG);
+            let attempts = if update { 60 } else { 4 };
+            let mut owns_channel = false;
+            for _ in 0..attempts {
+                std::thread::sleep(std::time::Duration::from_millis(if update { 500 } else { 100 }));
+                if deeplink::take_over() {
+                    owns_channel = true;
+                    break;
+                }
+                handed = match deeplink::from_args() {
+                    Some(invite) => deeplink::forward(&invite.message()),
+                    None => deeplink::forward_show(),
+                };
+                if handed {
+                    break;
+                }
+            }
+            if !owns_channel {
+                return Ok(());
+            }
         }
     }
     if handed {

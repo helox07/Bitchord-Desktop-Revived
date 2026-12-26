@@ -566,6 +566,40 @@ fn steady_url(ctx: &egui::Context, base: &str, px: u32) -> String {
     }
 }
 
+/// Keep the listed thumbnail visible while a sharper player cover loads.
+fn player_cover(ctx: &egui::Context, thumb: &Thumb, px: u32) -> (String, Rect) {
+    let size = Vec2::splat(px as f32);
+    let load = |url: &str| egui::Image::new(url).load_for_size(ctx, size);
+    let best = steady_url(ctx, &thumb.url, px);
+    if let Some(max) = crate::model::ytimg_max(&thumb.url) {
+        let side = |w, h| crate::model::square_crop_px(w, h).map_or(w.min(h), |(_, _, side)| side);
+        let listed = side(thumb.width, thumb.height);
+        for (suffix, expected) in [("maxresdefault.jpg", 720), ("hq720.jpg", 720), ("sddefault.jpg", 360), ("hqdefault.jpg", 270)] {
+            if expected <= listed {
+                break;
+            }
+            let url = max.replace("maxresdefault.jpg", suffix);
+            match load(&url) {
+                Ok(egui::load::TexturePoll::Ready { texture }) => {
+                    let (width, height) = (texture.size.x as u32, texture.size.y as u32);
+                    // Some missing variants return a tiny placeholder instead of a 404.
+                    if side(width, height) >= expected && side(width, height) > listed {
+                        return (url, Thumb { url: String::new(), width, height }.square_uv());
+                    }
+                }
+                Ok(egui::load::TexturePoll::Pending { .. }) => break,
+                Err(_) => {}
+            }
+        }
+    }
+    let url = if best == thumb.url || matches!(load(&best), Ok(egui::load::TexturePoll::Ready { .. })) {
+        best
+    } else {
+        thumb.url.clone()
+    };
+    (url, thumb.square_uv())
+}
+
 /// Paint a cover image (square-cropped, CDN-resized) with a placeholder underneath.
 pub fn paint_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
     let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
@@ -582,24 +616,28 @@ pub fn paint_cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, thumbs: &[Thumb], 
 
 /// [`paint_cover_xfade`] fetching the image at `px` rather than the drawn size (see
 /// [`paint_cover_px`]).
-pub fn paint_cover_xfade_px(ui: &Ui, site: egui::Id, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32) {
+pub fn paint_cover_xfade_px(ui: &Ui, site: egui::Id, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32, px: u32) -> bool {
     if !ui.is_rect_visible(rect) {
-        return;
+        return false;
     }
     let px = fetch_px(px);
     ui.painter().rect_filled(rect, radius, theme::glass(0.07));
     let Some(t) = pick_thumb(thumbs, px.min(544)) else {
         icon_at(ui, rect.center(), icon::MUSIC, rect.width() * 0.3, theme::text_faint());
-        return;
+        ui.data_mut(|data| data.remove::<Shown>(site.with("cover-shown")));
+        return true;
     };
-    let mut uv = t.square_uv();
+    let (url, mut uv) = if px >= 240 {
+        player_cover(ui.ctx(), t, px.max(960))
+    } else {
+        (steady_url(ui.ctx(), &t.url, px), t.square_uv())
+    };
     if zoom > 1.0 {
         let c = uv.center();
         let half = uv.size() / (2.0 * zoom);
         uv = Rect::from_center_size(c, half * 2.0);
     }
-    let url = steady_url(ui.ctx(), &t.url, px);
-    cover_xfade(ui, site, rect, radius, &url, uv, Color32::WHITE);
+    cover_xfade(ui, site, rect, radius, &url, uv, Color32::WHITE)
 }
 
 /// [`paint_cover`] fetching the image at `px` rather than the drawn size. A cover that
@@ -646,13 +684,12 @@ pub fn paint_when_ready(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect) {
 /// Paint the cover cropped to fill `rect` (any aspect), tinted, for full-bleed backdrops.
 pub fn paint_cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], tint: Color32) {
     let ppp = ui.ctx().pixels_per_point();
-    let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).clamp(200, 1200);
+    let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).max(960);
     let Some(t) = pick_thumb(thumbs, px) else { return };
-    let uv = t.square_uv();
+    let (url, uv) = player_cover(ui.ctx(), t, px);
     // Crop the square to the rect's aspect ratio, keeping the centre.
     let aspect = rect.width() / rect.height().max(1.0);
     let size = if aspect >= 1.0 { vec2(uv.width(), uv.height() / aspect) } else { vec2(uv.width() * aspect, uv.height()) };
-    let url = steady_url(ui.ctx(), &t.url, px);
     paint_remote(ui, &url, rect, 0.0, Rect::from_center_size(uv.center(), size), tint);
 }
 
@@ -680,7 +717,8 @@ pub fn melt_edges(ui: &Ui, rect: Rect, bg: Color32, side: f32, top: f32, bottom:
 pub fn preload_cover(ctx: &egui::Context, thumbs: &[Thumb], px: u32) {
     let px = fetch_px(px);
     if let Some(t) = pick_thumb(thumbs, px.min(544)) {
-        let _ = egui::Image::new(sized(&t.url, px)).load_for_size(ctx, Vec2::splat(px as f32));
+        let (url, _) = player_cover(ctx, t, px.max(960));
+        let _ = egui::Image::new(url).load_for_size(ctx, Vec2::splat(px as f32));
     }
 }
 
@@ -692,9 +730,8 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, thumbs: &[Thumb
     ui.painter().circle_filled(center, r, theme::glass(0.07));
     let px = fetch_px(px);
     let Some(t) = pick_thumb(thumbs, px.min(544)) else { return };
-    let url = steady_url(ui.ctx(), &t.url, px);
+    let (url, uv) = player_cover(ui.ctx(), t, px.max(960));
     let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)), Ok(egui::load::TexturePoll::Ready { .. }));
-    let uv = t.square_uv();
     dissolve(ui, site, &url, uv, ready, &mut |u, uv, a| {
         disc_at(ui, center, r, u, uv, angle, tint.gamma_multiply(a));
     });
@@ -734,28 +771,48 @@ struct Shown {
     /// When the change was first seen, to give up on a cover that never downloads.
     swap_at: f64,
     /// When the dissolve started; None while the incoming image downloads.
-    fade_from: Option<f64>,
+    fade_from: Option<(f64, Rect)>,
 }
 
 /// Paint `url` into this slot, dissolving from the cover `site` showed last when it
 /// changes. The last cover stays up until the new one has downloaded, so a track
 /// change never blinks through the placeholder.
-fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &mut dyn FnMut(&str, Rect, f32)) {
+fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &mut dyn FnMut(&str, Rect, f32)) -> bool {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let key = site.with("cover-shown");
     let Some(mut s) = ctx.data(|d| d.get_temp::<Shown>(key)) else {
         paint(url, uv, 1.0);
         ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
-        return;
+        return ready;
     };
+    // Finish the visible blend before switching to another resolution or track.
+    if let (Some((from, target_uv)), Some(target)) = (s.fade_from, s.to.as_deref()) {
+        let p = (((now - from) / COVER_XFADE) as f32).clamp(0.0, 1.0);
+        if p < 1.0 {
+            // The incoming texture is composited over the outgoing one, which
+            // stays opaque to keep the background from bleeding through.
+            paint(&s.url, s.uv, 1.0);
+            paint(target, target_uv, theme::ease_in_out(p));
+            ctx.request_repaint();
+            return false;
+        }
+        let settled = target == url && ready;
+        paint(target, target_uv, 1.0);
+        s = Shown { url: target.to_owned(), uv: target_uv, to: None, swap_at: now, fade_from: None };
+        ctx.data_mut(|d| d.insert_temp(key, s));
+        if !settled {
+            ctx.request_repaint();
+        }
+        return settled;
+    }
     if s.url == url {
         // Back to what's on screen (or never left): drop any dissolve in flight.
         paint(url, uv, 1.0);
         if s.to.is_some() {
             ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
         }
-        return;
+        return ready;
     }
     if s.to.as_deref() != Some(url) {
         // A new cover arrived (possibly mid-dissolve): dissolve from what is on screen.
@@ -764,34 +821,29 @@ fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &m
         s.fade_from = None;
     }
     if !ready {
-        if now - s.swap_at < 3.0 {
+        let remaining = 3.0 - (now - s.swap_at);
+        if remaining > 0.0 {
             paint(&s.url, s.uv, 1.0);
             ctx.data_mut(|d| d.insert_temp(key, s));
-            ctx.request_repaint();
-            return;
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            return false;
         }
         // A cover that never arrives: its placeholder beats freezing the old one.
         paint(url, uv, 1.0);
         ctx.data_mut(|d| d.insert_temp(key, Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None }));
-        return;
+        return false;
     }
-    let from = *s.fade_from.get_or_insert(now);
-    let p = (((now - from) / COVER_XFADE) as f32).clamp(0.0, 1.0);
-    let e = theme::ease_in_out(p);
-    paint(&s.url, s.uv, 1.0 - e);
-    paint(url, uv, e);
-    if p >= 1.0 {
-        s = Shown { url: url.to_owned(), uv, to: None, swap_at: now, fade_from: None };
-    } else {
-        ctx.request_repaint();
-    }
+    paint(&s.url, s.uv, 1.0);
+    s.fade_from = Some((now, uv));
     ctx.data_mut(|d| d.insert_temp(key, s));
+    ctx.request_repaint();
+    false
 }
 
 /// [`paint_remote`] for a sleeve that dissolves between tracks instead of swapping.
-fn cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, url: &str, uv: Rect, tint: Color32) {
+fn cover_xfade(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, url: &str, uv: Rect, tint: Color32) -> bool {
     let ready = matches!(egui::Image::new(url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }));
-    dissolve(ui, site, url, uv, ready, &mut |u, uv, a| paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a)));
+    dissolve(ui, site, url, uv, ready, &mut |u, uv, a| paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a)))
 }
 
 /// Album/playlist/artist/song card with hover zoom, scrim and a play button. `pin`: see
@@ -2099,7 +2151,8 @@ pub fn paint_remote(ui: &Ui, url: &str, rect: Rect, radius: f32, uv: Rect, tint:
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let id = egui::Id::unique(("img-fade", url));
-    match egui::Image::new(url).load_for_size(ctx, rect.size()) {
+    let render_size = rect.size() * ctx.pixels_per_point().max(1.0);
+    match egui::Image::new(url).load_for_size(ctx, render_size) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
             // Fade only what was seen loading; Some(None) = waiting, Some(Some(t)) = fading since t.
             let a = match ctx.data(|d| d.get_temp::<Option<f64>>(id)) {
@@ -2133,6 +2186,10 @@ pub struct MotionSprite {
 
 /// Paint a motion frame into `rect`, centre-cropped like the still sleeve it replaces.
 pub fn paint_motion(ui: &Ui, rect: Rect, radius: f32, s: &MotionSprite) {
+    paint_motion_with_opacity(ui, rect, radius, s, 1.0);
+}
+
+pub(super) fn paint_motion_with_opacity(ui: &Ui, rect: Rect, radius: f32, s: &MotionSprite, opacity: f32) {
     if !ui.is_rect_visible(rect) || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
@@ -2143,7 +2200,7 @@ pub fn paint_motion(ui: &Ui, rect: Rect, radius: f32, s: &MotionSprite) {
     } else {
         Rect::from_center_size(pos2(0.5, 0.5), vec2(rect_aspect / tex_aspect, 1.0))
     };
-    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(radius as u8), Color32::WHITE)
+    let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(radius as u8), Color32::WHITE.gamma_multiply(opacity))
         .with_texture(s.id, uv);
     ui.painter().add(shape);
 }

@@ -8,6 +8,44 @@
 
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
 
+/// The same scalable favourite mark in the dock and Now Playing.
+pub fn heart(ui: &Ui, center: Pos2, size: f32, liked: bool, outline: Color32) {
+    let color = if liked { Color32::from_rgb(235, 35, 75) } else { outline };
+    // Rounded lobes, notch and tip follow the supplied heart silhouette.
+    let curves = [
+        [(0.0, -0.22), (-0.02, -0.22), (-0.02, -0.25), (-0.05, -0.29)],
+        [(-0.05, -0.29), (-0.29, -0.61), (-0.56, -0.39), (-0.50, -0.08)],
+        [(-0.50, -0.08), (-0.46, 0.10), (-0.19, 0.34), (-0.06, 0.43)],
+        [(-0.06, 0.43), (-0.02, 0.46), (0.02, 0.46), (0.06, 0.43)],
+        [(0.06, 0.43), (0.19, 0.34), (0.46, 0.10), (0.50, -0.08)],
+        [(0.50, -0.08), (0.56, -0.39), (0.29, -0.61), (0.05, -0.29)],
+        [(0.05, -0.29), (0.02, -0.25), (0.02, -0.22), (0.0, -0.22)],
+    ];
+    let mut points = Vec::with_capacity(112);
+    for curve in curves {
+        for step in 0..16 {
+            let t = step as f32 / 16.0;
+            let u = 1.0 - t;
+            let weights = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let mut point = egui::Vec2::ZERO;
+            for (control, weight) in curve.iter().zip(weights) {
+                point += vec2(control.0, control.1) * weight;
+            }
+            points.push(center + point * size);
+        }
+    }
+    if liked {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, color);
+        for point in &points { mesh.colored_vertex(*point, color); }
+        for i in 0..points.len() {
+            mesh.add_triangle(0, i as u32 + 1, ((i + 1) % points.len()) as u32 + 1);
+        }
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
+    ui.painter().add(egui::Shape::closed_line(points, egui::Stroke::new(1.3, color)));
+}
+
 pub const SHUFFLE: &[u8] = include_bytes!("../../assets/icon/glyphs/shuffle.png");
 pub const PREVIOUS: &[u8] = include_bytes!("../../assets/icon/glyphs/prev.png");
 pub const PLAY: &[u8] = include_bytes!("../../assets/icon/glyphs/play.png");

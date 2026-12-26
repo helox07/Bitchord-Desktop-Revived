@@ -1290,7 +1290,9 @@ impl App {
         // Dev hook: YTM_FONT=<font name> tries a font without saving it. Nothing is
         // forced on a fresh install: the theme's own font shows until the listener
         // picks one.
-        theme::set_font_choice(&dev_var("YTM_FONT").map(str::to_owned).or_else(|| get("font")).unwrap_or_default());
+        theme::set_font_choice(&dev_var("YTM_FONT").map(str::to_owned).or_else(|| {
+            if get("reference_sidebar_v1").is_some() { get("font") } else { None }
+        }).unwrap_or_else(|| "SF Pro Display".to_owned()));
         let discord_enabled = get("discord_enabled").is_none_or(|v| v == "1");
         let discord_prefs = get("discord")
             .and_then(|s| crate::discord::Prefs::from_saved(&s))
@@ -1588,7 +1590,7 @@ impl App {
             notified: None,
             hidden_to_tray: false,
             good_window: get("window"),
-            sidebar_collapsed: get("sidebar_collapsed").is_none_or(|v| v == "1"),
+            sidebar_collapsed: get("reference_sidebar_v1").is_some() && get("sidebar_collapsed").is_some_and(|v| v == "1"),
             playlist_order: get("playlist_order").map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             hidden_playlists: get("hidden_playlists").map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             pinned: get("pinned_playlists").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
@@ -2730,6 +2732,7 @@ impl eframe::App for App {
         let wayland = integrations::is_wayland(frame);
         self.wayland = wayland;
         if crate::deeplink::take_show() {
+            self.mini.request(false);
             self.bring_back(ctx, wayland);
         }
         for invite in crate::deeplink::take() {
@@ -3034,14 +3037,14 @@ impl eframe::App for App {
             // The top of the window, down to the search box's row: what's on it comes after.
             titlebar::drag_area(ui, egui::Rect::from_min_size(screen.min, egui::vec2(screen.width(), titlebar::HEIGHT)), "main");
         }
-        if !self.fullscreen && covered {
+        if !self.fullscreen && !covered {
             // Now playing hides the pages: the player bar keeps its full-width place.
             let page = screen;
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 .frame(egui::Frame::new())
                 .show_separator_line(false)
-                .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
+                .show(ui, |ui| shell::player_bar(self, ui, now));
         }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
@@ -3126,18 +3129,7 @@ impl eframe::App for App {
             // it to the window's foot rather than stopping at a seam. The Area holds only the
             // island's own room — the pill and the band its swipes cover — so nothing on the
             // page above it answers to the player.
-            let strip = egui::Rect::from_min_max(
-                egui::pos2(page.left(), screen.bottom() - shell::island_band()),
-                egui::pos2(main_right, screen.bottom()),
-            );
-            egui::Area::new(egui::Id::unique("player-bar"))
-                .fixed_pos(strip.min)
-                .order(egui::Order::Middle)
-                .show(&ctx, |ui| {
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                        shell::player_bar(self, ui, now, true, page);
-                    });
-                });
+
         }
         // Settings, over the pages; the player bar below it stays in reach. Now playing
         // opening over it closes it.
@@ -3305,6 +3297,7 @@ impl eframe::App for App {
         storage.set_string("language", self.language.clone().unwrap_or_default());
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
+        storage.set_string("reference_sidebar_v1", "1".into());
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
         // The sidebar's playlist order, completed with any playlist that appeared since
         // it was last changed (so a drag can place them all).

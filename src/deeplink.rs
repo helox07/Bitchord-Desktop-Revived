@@ -413,9 +413,6 @@ pub fn claim() -> Claim {
     if win::serve_pipe() {
         Claim::First
     } else {
-        // The name is held by another copy; if it dies without a successor, a retry
-        // thread takes the pipe over (an updater relaunch does exactly this).
-        win::spawn_pipe_retry();
         Claim::Busy
     }
 }
@@ -439,8 +436,7 @@ pub fn take_over() -> bool {
 
 #[cfg(windows)]
 pub fn take_over() -> bool {
-    // The retry thread `claim` spawned does this on its own.
-    false
+    win::serve_pipe()
 }
 
 /// Hand `msg` (a jam code, or the window request) to the copy that serves the channel.
@@ -481,24 +477,6 @@ mod win {
         let Some(pipe) = create_pipe() else { return false };
         spawn_serve(pipe);
         true
-    }
-
-    /// Another copy holds the name: keep asking for it on a background thread, so this
-    /// copy becomes the server when the holder dies (an updater relaunch, or a crash).
-    pub fn spawn_pipe_retry() {
-        let spawned = std::thread::Builder::new().name("deeplink-takeover".into()).spawn(|| {
-            for _ in 0..60 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                if let Some(pipe) = create_pipe() {
-                    log::info!("jam link pipe: taken over after the previous holder left");
-                    spawn_serve(pipe);
-                    return;
-                }
-            }
-        });
-        if let Err(e) = spawned {
-            log::warn!("jam link takeover: {e}");
-        }
     }
 
     fn create_pipe() -> Option<Pipe> {

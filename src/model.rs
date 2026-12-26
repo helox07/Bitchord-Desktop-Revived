@@ -108,7 +108,11 @@ pub fn pick(thumbs: &[Thumb], min_px: u32) -> Option<&str> {
 /// A YouTube video thumbnail's largest size (1280×720), for one listed smaller. Not every
 /// video has one that big: it fails to load, and the one listed stays.
 pub fn ytimg_max(url: &str) -> Option<String> {
-    let id = url.split_once("i.ytimg.com/vi/")?.1.split('/').next().filter(|id| !id.is_empty())?;
+    let path = url.strip_prefix("https://")?.split_once('/')?;
+    if !matches!(path.0, "i.ytimg.com" | "i9.ytimg.com" | "img.youtube.com") {
+        return None;
+    }
+    let id = path.1.strip_prefix("vi/").or_else(|| path.1.strip_prefix("vi_webp/"))?.split('/').next().filter(|id| !id.is_empty())?;
     Some(format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg"))
 }
 
@@ -145,6 +149,8 @@ mod sized_tests {
     fn a_video_thumbnail_has_a_biggest_size() {
         let listed = "https://i.ytimg.com/vi/3JBKp0YbSEc/hq720.jpg?sqp=-oaymwEKCNUGEN8DIABIWg&rs=AMzJL3mWm";
         assert_eq!(ytimg_max(listed).as_deref(), Some("https://i.ytimg.com/vi/3JBKp0YbSEc/maxresdefault.jpg"));
+        assert_eq!(ytimg_max("https://i9.ytimg.com/vi_webp/3JBKp0YbSEc/hqdefault.webp"), ytimg_max(listed));
+        assert_eq!(ytimg_max("https://example.com/i.ytimg.com/vi/3JBKp0YbSEc/hqdefault.jpg"), None);
         assert_eq!(ytimg_max("https://lh3.googleusercontent.com/abc=w544-h544"), None);
     }
 
