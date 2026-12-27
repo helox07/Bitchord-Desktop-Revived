@@ -6,15 +6,15 @@ on:
   push:
     branches: [main]
     paths-ignore: ['**/*.md']
-concurrency:
-  group: bitchord-custom-windows
-  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
   windows:
     if: github.repository == 'helox07/Bitchord-Desktop-Revived' && github.ref == 'refs/heads/main'
-    runs-on: windows-2022
+    concurrency:
+      group: custom-windows-release-v2
+      cancel-in-progress: false
+    runs-on: windows-latest
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +63,7 @@ jobs:
         run: |
           set -eu
           cargo test --locked --release --bin bitchord update::tests
-          cargo build --locked --release
+          cargo build --locked --release --bin bitchord
       - name: Create Inno Setup installer and verify embedded payload
         if: env.YTM_VERSION
         shell: pwsh
