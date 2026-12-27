@@ -1965,6 +1965,12 @@ async fn write(api: &Api, endpoint: &str, body: Value) -> anyhow::Result<Value> 
 }
 
 /// Like [`write`], as `account`: the sign-in and channel that asked for it.
+pub async fn order_chart(api: &Api, account: &Session, id: &str, actions: Vec<Value>) -> anyhow::Result<()> {
+    let reply = write_as(api, account, "browse/edit_playlist", json!({"playlistId": id, "actions": actions})).await?;
+    anyhow::ensure!(reply["status"].as_str().is_some_and(|s| s.contains("SUCCEEDED")), "unconfirmed chart order");
+    Ok(())
+}
+
 async fn write_as(api: &Api, account: &Session, endpoint: &str, body: Value) -> anyhow::Result<Value> {
     let value = api.call_signed_in_as(account, endpoint, body).await?;
     if value["status"].as_str().is_some_and(|s| !s.contains("SUCCEEDED")) {

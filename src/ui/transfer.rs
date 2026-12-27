@@ -19,6 +19,8 @@ const SPOTIFY: Color32 = Color32::from_rgb(30, 215, 96);
 /// What's being set up on the start screen (kept while browsing elsewhere).
 #[derive(Default)]
 pub struct Setup {
+    chart_due: f64,
+    chart_rx: Option<std::sync::mpsc::Receiver<(String, bool)>>,
     /// The chosen library entry, by source.
     picked: Option<Source>,
     link: String,
@@ -1529,6 +1531,46 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
 
 /// Once a frame: tell the user when the transfer needs them or finished.
 pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
+    // Only the selected account's existing playlist can qualify.
+    if let Some(rx) = &app.xfer.chart_rx {
+        match rx.try_recv() {
+            Ok((id, changed)) => {
+                app.xfer.chart_rx = None;
+                if changed && app.logged_in {
+                    app.load_list(&id, false, true);
+                    app.request_library();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => app.xfer.chart_rx = None,
+            Err(_) => {}
+        }
+    }
+    if app.logged_in && now >= app.xfer.chart_due && app.xfer.chart_rx.is_none() && !app.transfer.running() {
+        app.xfer.chart_due = now + 30.0;
+        let target = app.library.as_ref().map(|l| &l.playlists).or(app.sidebar_cache.as_ref())
+            .and_then(|cards| cards.iter().find_map(|c| match &c.target {
+                Target::Playlist(id) if crate::transfer::chart::target(id) => Some(id.clone()),
+                _ => None,
+            }));
+        if let Some(id) = target {
+            app.xfer.chart_due = now + 1800.0;
+            let transfer = app.transfer.clone();
+            let api = app.backend.api();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.xfer.chart_rx = Some(rx);
+            let ctx = ctx.clone();
+            app.backend.spawn(async move {
+                let changed = transfer.sync_global(&api, &id).await.unwrap_or_else(|e| {
+                    log::warn!("Global chart sync deferred: {e:#}");
+                    false
+                });
+                let _ = tx.send((id, changed));
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(app.xfer.chart_due - now));
+    }
+
     // Dev hook: YTM_TRANSFER_LINK=<link> fills in the playlist link.
     if !app.xfer.dev
         && app.xfer.link.is_empty()

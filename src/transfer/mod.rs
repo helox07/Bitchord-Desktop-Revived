@@ -7,6 +7,7 @@
 //! Progress is saved as it goes, so quitting or losing the connection never repeats work.
 
 pub mod spotify;
+pub mod chart;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
