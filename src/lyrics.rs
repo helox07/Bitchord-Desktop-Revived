@@ -297,6 +297,30 @@ pub fn copy_text(l: &Lyrics) -> String {
 
 // ------------------------------------------------------------------- API client
 
+pub type Preview<'a> = &'a (dyn Fn(&[Lyrics]) + std::marker::Sync);
+
+/// Forward each usable result before waiting on the remaining providers.
+/// Partial sets must never enter the final-result cache.
+async fn preview_result(
+    future: impl std::future::Future<Output = anyhow::Result<Vec<Lyrics>>>, preview: Preview<'_>,
+) -> anyhow::Result<Vec<Lyrics>> {
+    let rows = future.await?;
+    if !rows.is_empty() {
+        preview(&rows);
+    }
+    Ok(rows)
+}
+
+pub async fn preview_source(
+    future: impl std::future::Future<Output = Vec<Lyrics>>, preview: Preview<'_>,
+) -> Vec<Lyrics> {
+    let songs = future.await;
+    if !songs.is_empty() {
+        preview(&songs);
+    }
+    songs
+}
+
 pub struct Client {
     http: reqwest::Client,
     jwt_file: PathBuf,
@@ -357,7 +381,7 @@ impl Client {
     /// Every source's lyrics for a song: the Better Lyrics stream, Unison, lrc.red,
     /// and the app's own providers (PaxSenix, LyricsPlus, Genius), together. Two asks
     /// for the same song share one round.
-    pub async fn fetch(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+    pub async fn fetch(&self, q: &Query<'_>, preview: Preview<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
         if let Some(set) = self.cached_for(q.video_id) {
             return Ok(set);
         }
@@ -382,7 +406,7 @@ impl Client {
         let (tx, rx) = tokio::sync::watch::channel(None);
         in_flight.insert(q.video_id.to_owned(), std::sync::Arc::new(rx));
         drop(in_flight);
-        let res = self.fetch_all(q).await;
+        let res = self.fetch_all(q, preview).await;
         self.in_flight.lock().await.remove(q.video_id);
         match res {
             Ok(set) => {
@@ -397,14 +421,14 @@ impl Client {
         }
     }
 
-    async fn fetch_all(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+    async fn fetch_all(&self, q: &Query<'_>, preview: Preview<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
         let (stream, unison, lrcred, paxsenix, lyricsplus, genius) = tokio::join!(
-            self.fetch_stream(q),
-            self.fetch_unison(q),
-            self.fetch_lrcred(q),
-            self.fetch_paxsenix(q),
-            self.fetch_lyricsplus(q),
-            self.fetch_genius(q)
+            preview_result(self.fetch_stream(q), preview),
+            preview_result(self.fetch_unison(q), preview),
+            preview_result(self.fetch_lrcred(q), preview),
+            preview_source(self.fetch_paxsenix(q), preview),
+            preview_source(self.fetch_lyricsplus(q), preview),
+            preview_source(self.fetch_genius(q), preview)
         );
         let mut sources = Vec::new();
         match stream {
@@ -425,7 +449,7 @@ impl Client {
         // The stream asks LRCLib by YouTube's own title, which misses "Song (Official
         // Video)" and "Artist - Song"; and when the stream fails, LRCLib still answers.
         if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
-            match self.fetch_lrclib(q).await {
+            match preview_result(self.fetch_lrclib(q), preview).await {
                 Ok(s) => sources.extend(s),
                 Err(e) => log::info!("lrclib: {e:#}"),
             }
@@ -2528,6 +2552,26 @@ pub fn parse_ttml(text: &str, song_ms: i32) -> Ttml {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_arrives_while_another_provider_is_pending() {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let show = |rows: &[Lyrics]| { seen.fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed); };
+        let rows = vec![Lyrics {
+            lines: Vec::new(), sync: Sync::Line, provider: Provider::LrclibSynced,
+            language: None, songwriters: Vec::new(), unison: None,
+        }];
+        preview_source(async { Vec::new() }, &show).await;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let slow = std::future::pending::<()>();
+        let mut all = std::pin::pin!(async { tokio::join!(preview_source(async { rows }, &show), slow) });
+        tokio::select! {
+            biased;
+            _ = &mut all => panic!("unexpected completion"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn speed_markers_leave_the_original_title() {

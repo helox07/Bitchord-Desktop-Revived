@@ -2539,16 +2539,24 @@ impl Backend {
         if moot() {
             return Ok(());
         }
-        let mut prefetched = self.prefetched.lock().unwrap();
-        // Even a switch back to the original setting can leave a stream from the other mode.
-        if self.backup_stream_revision.load(Ordering::Relaxed) != backup_stream_revision {
-            return Ok(());
+        {
+            let mut prefetched = self.prefetched.lock().unwrap();
+            // Even a switch back to the original setting can leave a stream from the other mode.
+            if self.backup_stream_revision.load(Ordering::Relaxed) != backup_stream_revision {
+                return Ok(());
+            }
+            log::debug!("prefetch {video_id}");
+            let (found, deferred_addons) = found?;
+            let opened = self.start_stream(&video_id, found, true, deferred_addons);
+            if let Some((_, (old, ..))) = prefetched.replace((video_id, opened)) {
+                old.cancel();
+            }
         }
-        log::debug!("prefetch {video_id}");
-        let (found, deferred_addons) = found?;
-        let opened = self.start_stream(&video_id, found, true, deferred_addons);
-        if let Some((_, (old, ..))) = prefetched.replace((video_id, opened)) {
-            old.cancel();
+        // Warm only the confirmed next song, after audio prefetch releases its lock.
+        if let Some(next) = meta.filter(|t| t.duration.is_some() && !crate::local::is_local(&t.id))
+            && self.lyrics.cached_for(&next.id).is_none()
+        {
+            self.lyrics_for(&next).await;
         }
         Ok(())
     }
@@ -2562,22 +2570,48 @@ impl Backend {
         // the two API calls are skipped.
         let cached = self.lyrics.cached_for(&t.id);
         let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain)));
-        let query = lyrics::Query {
-            video_id: &t.id,
-            song: &t.title,
-            artist: &artist,
-            album: t.album.as_ref().map(|a| a.name.as_str()),
-            duration: match t.duration {
-                Some(d) => Some(d),
-                None => self.stream_duration(&t.id).await,
-            },
-            bare_song: &bare_song,
-            main_artist: &main_artist,
+        let partial = std::sync::Mutex::new(Vec::<lyrics::Lyrics>::new());
+        let preview = |rows: &[lyrics::Lyrics]| {
+            if std::env::var_os("YTM_LYRICS_FAIL").is_some() { return; }
+            let mut sources = partial.lock().unwrap();
+            for row in rows {
+                if !sources.iter().any(|l| l.provider == row.provider) {
+                    sources.push(row.clone());
+                }
+            }
+            if !sources.is_empty() {
+                let lyrics = std::sync::Arc::new(LyricsSet { sources: sources.clone() });
+                let _ = self.tx.send(Resp::Lyrics { video_id: t.id.clone(), lyrics });
+            }
+        };
+        if let Some(set) = &cached {
+            if have_ytm && std::env::var_os("YTM_LYRICS_FAIL").is_none() { return set.clone(); }
+            preview(&set.sources);
+        }
+        let providers = async {
+            if let Some(set) = cached { return Ok::<_, anyhow::Error>(set); }
+            let query = lyrics::Query {
+                video_id: &t.id,
+                song: &t.title,
+                artist: &artist,
+                album: t.album.as_ref().map(|a| a.name.as_str()),
+                duration: match t.duration {
+                    Some(d) => Some(d),
+                    None => self.stream_duration(&t.id).await,
+                },
+                bare_song: &bare_song,
+                main_artist: &main_artist,
+            };
+            self.lyrics.fetch(&query, &preview).await
         };
         let (res, caps, tab) = if have_ytm {
-            (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())
+            (providers.await, Vec::new(), Vec::new())
         } else {
-            tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id))
+            tokio::join!(
+                providers,
+                lyrics::preview_source(crate::ytm::captions(&self.api, &t.id), &preview),
+                lyrics::preview_source(crate::ytm::lyrics_tab(&self.api, &t.id), &preview)
+            )
         };
         let set = res.unwrap_or_else(|e| {
             log::warn!("lyrics failed: {e:#}");
@@ -2609,10 +2643,10 @@ impl Backend {
 
     /// The song's length from its stream, for a track listed without one (some home,
     /// radio and queue rows). Without a duration Better Lyrics only finds plain lyrics,
-    /// so wait for playback to resolve the stream, up to 15 s. The player's own duration
+    /// so wait for playback to resolve the stream, up to one second. The player's own duration
     /// counts too: starting a song clears it, and a restored session sets it.
     async fn stream_duration(&self, video_id: &str) -> Option<u32> {
-        for _ in 0..150 {
+        for _ in 0..10 {
             let ms = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id).map(|(_, s)| s.duration_ms);
             let ms = ms.filter(|ms| *ms > 0).or_else(|| self.audio.status.duration().map(|d| d.as_millis() as u64));
             if let Some(ms) = ms.filter(|ms| *ms > 0) {
